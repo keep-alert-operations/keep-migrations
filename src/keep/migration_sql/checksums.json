@@ -66,5 +66,6 @@
   "0068_incident_count_panels.sql": "044f6528c88452eb85cc6720737ccdc8232b35b2078a8532bc0164c227f17218",
   "0069_incident_ticket.sql": "27d1609c59705efcca738d4e5b9b32215b3abba24593f1698d0f5f587d73aa74",
   "0070_password_login_adapi.sql": "66d2466a986e04142f39c8c17564c565f0a0fb85259438773c6bdf5e181b73ca",
-  "0071_v1_native_fields.sql": "b7f7d7c9cc47c9abaa682e7af296021dbb6c4c489ddbaccececbd453991828ce"
+  "0071_v1_native_fields.sql": "b7f7d7c9cc47c9abaa682e7af296021dbb6c4c489ddbaccececbd453991828ce",
+  "0072_keep_assistant.sql": "922b3800d9f8f7b6355d6b3ee3a323c311e34d124b1eb88b7ae95fce444c6b47"
 }
