@@ -1,5 +1,6 @@
 """Migration adoption and failure safety on a disposable PostgreSQL cluster."""
 
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import os
@@ -72,7 +73,7 @@ def cli(dsn, *args):
 
 def assert_head_and_privileges(dsn):
     with psycopg.connect(dsn) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [("0071",)]
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [("0072",)]
         for role in ("keep_api", "keep_worker"):
             for table in ("schema_migrations", "alembic_version"):
                 for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"):
@@ -86,7 +87,7 @@ def assert_head_and_privileges(dsn):
 def test_fresh_install_and_repeat(migration_db):
     migrate(migration_db)
     before = ledger(migration_db)
-    assert len(before) == 68
+    assert len(before) == 69
     migrate(migration_db)
     assert ledger(migration_db) == before
     assert_head_and_privileges(migration_db)
@@ -178,7 +179,7 @@ def test_cli_upgrade_current_and_unsupported_mutations(migration_db):
         ).fetchone() == (None, None)
     upgraded = cli(migration_db, "upgrade", "head")
     assert upgraded.returncode == 0, upgraded.stderr
-    assert "0071" in cli(migration_db, "current").stdout
+    assert "0072" in cli(migration_db, "current").stdout
     for args in (("downgrade", "base"), ("stamp", "base"), ("upgrade", "head", "--sql")):
         assert cli(migration_db, *args).returncode != 0
     assert_head_and_privileges(migration_db)
@@ -234,7 +235,7 @@ def test_two_processes_serialize_on_the_existing_lock(migration_db):
                 if process.poll() is None:
                     process.kill()
                     process.communicate(timeout=10)
-    assert len(ledger(migration_db)) == 68
+    assert len(ledger(migration_db)) == 69
     assert_head_and_privileges(migration_db)
 
 
@@ -1132,4 +1133,249 @@ def test_v1_native_fields_add_object_and_widen_severity(migration_db):
                 assert conn.execute(
                     "SELECT has_column_privilege(%s,'alerts','object',%s)", (role, privilege)
                 ).fetchone() == (True,), (role, privilege)
+    assert_head_and_privileges(migration_db)
+
+
+ASSISTANT_TABLES = ("assistant_chats", "assistant_messages", "assistant_proposals")
+VIA_TABLES = ("configuration_activity", "maintenance_revisions", "correlation_rule_revisions")
+
+
+def assistant_chat(conn, tenant, person, at):
+    """One chat last active at ``at``: a question, a reply and the reply's proposal."""
+    chat, question, reply = uuid4(), uuid4(), uuid4()
+    conn.execute(
+        "INSERT INTO assistant_chats(id,tenant_id,principal_id,title,created_at,updated_at) "
+        "VALUES(%s,%s,%s,'Firing checkout alerts',%s,%s)",
+        (chat, tenant, person, at - timedelta(minutes=5), at),
+    )
+    conn.execute(
+        "INSERT INTO assistant_messages(id,tenant_id,chat_id,seq,role,body,command_id,created_at) "
+        "VALUES(%s,%s,%s,0,'user',%s,%s,%s),(%s,%s,%s,1,'assistant',%s,NULL,%s)",
+        (
+            question, tenant, chat, json.dumps({"text": "Assign the firing alerts to me"}), uuid4(), at,
+            reply, tenant, chat, json.dumps({"blocks": []}), at,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO assistant_proposals(id,tenant_id,chat_id,message_id,principal_id,state,title,"
+        "items,created_at,expires_at) VALUES(%s,%s,%s,%s,%s,'pending','Assign 4 alerts to you',%s,%s,%s)",
+        (uuid4(), tenant, chat, reply, person, json.dumps([]), at, at + timedelta(hours=1)),
+    )
+    return chat, reply
+
+
+def test_keep_assistant_chats_are_private_to_the_api_and_retained_by_the_team(migration_db):
+    """Requirements: REV-79; assistant 8 and 9; system completion 19 and 21; plan A2 and A16."""
+    legacy_install(migration_db, "0071")
+    tenant, other, person, window, rule = uuid4(), uuid4(), uuid4(), uuid4(), uuid4()
+    with psycopg.connect(migration_db) as conn:
+        for key, name in ((tenant, "assistant"), (other, "other")):
+            conn.execute(
+                "INSERT INTO tenants(id,kind,name,name_key) VALUES(%s,'specific',%s,%s)", (key, name, name)
+            )
+        conn.execute(
+            "INSERT INTO principals(id,directory_source,object_id,kind,display_name,eligible) "
+            "VALUES(%s,'adapi','dana','user','Dana Levi',true)",
+            (person,),
+        )
+        # History written before 0072; it keeps a NULL via.
+        conn.execute(
+            "INSERT INTO configuration_activity(id,tenant_id,resource_kind,resource_id,revision,kind,"
+            "command_id,actor_id,actor_label,after_revision,recorded_at) "
+            "VALUES(%s,%s,'preset',%s,1,'created',%s,%s,'Dana Levi',1,now())",
+            (uuid4(), tenant, uuid4(), uuid4(), person),
+        )
+        conn.execute("INSERT INTO maintenance_identities(id,tenant_id) VALUES(%s,%s)", (window, tenant))
+        conn.execute(
+            "INSERT INTO maintenance_revisions(tenant_id,window_id,revision,snapshot,action,recorded_at,"
+            "actor_id,actor_label) VALUES(%s,%s,1,'{}','created',now(),%s,'Dana Levi')",
+            (tenant, window, person),
+        )
+        conn.execute("INSERT INTO correlation_rule_identities(id,tenant_id) VALUES(%s,%s)", (rule, tenant))
+        conn.execute(
+            "INSERT INTO correlation_rule_revisions(tenant_id,rule_id,revision,snapshot,action,"
+            "changed_fields,command_id,recorded_at,actor_id,actor_label) "
+            "VALUES(%s,%s,1,'{}','created','[]',%s,now(),%s,'Dana Levi')",
+            (tenant, rule, uuid4(), person),
+        )
+    migrate(migration_db)
+    with psycopg.connect(migration_db) as conn:
+        assert conn.execute(
+            "SELECT rolcanlogin FROM pg_roles WHERE rolname='keep_assistant_retention'"
+        ).fetchone() == (False,)
+        for table in ASSISTANT_TABLES:
+            assert conn.execute(
+                "SELECT relrowsecurity,relforcerowsecurity FROM pg_class WHERE oid=%s::regclass",
+                (table,),
+            ).fetchone() == (True, True), table
+            policies = {
+                row[0]: row[1:]
+                for row in conn.execute(
+                    "SELECT policyname,cmd,array_to_string(roles,','),qual,with_check FROM pg_policies "
+                    "WHERE schemaname='public' AND tablename=%s",
+                    (table,),
+                )
+            }
+            assert set(policies) == {
+                "tenant_scope", "retention_scope_select", "retention_scope_delete",
+            }, table
+            command, roles, qual, check = policies["tenant_scope"]
+            assert (command, roles) == ("ALL", "keep_api"), table
+            assert "current_setting('keep.tenant_id'" in qual, table
+            assert "current_setting('keep.tenant_id'" in check, table
+            assert policies["retention_scope_select"] == (
+                "SELECT", "keep_assistant_retention", "true", None,
+            ), table
+            assert policies["retention_scope_delete"] == (
+                "DELETE", "keep_assistant_retention", "true", None,
+            ), table
+            # Exactly these grants; nothing for the workers, recovery or PUBLIC.
+            assert {
+                tuple(row)
+                for row in conn.execute(
+                    "SELECT a.grantee::regrole::text,a.privilege_type "
+                    "FROM pg_class c, aclexplode(c.relacl) a "
+                    "WHERE c.oid=%s::regclass AND a.grantee<>c.relowner",
+                    (table,),
+                )
+            } == {
+                ("keep_api", "SELECT"),
+                ("keep_api", "INSERT"),
+                ("keep_api", "UPDATE"),
+                ("keep_api", "DELETE"),
+                ("keep_assistant_retention", "SELECT"),
+                ("keep_assistant_retention", "DELETE"),
+            }, table
+            for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"):
+                assert conn.execute(
+                    "SELECT has_table_privilege('keep_worker',%s,%s)", (table, privilege)
+                ).fetchone() == (False,), (table, privilege)
+        # The marker columns: nullable, existing rows NULL, only 'assistant' accepted.
+        for table in VIA_TABLES:
+            name = sql.Identifier(table)
+            assert conn.execute(
+                "SELECT is_nullable,data_type FROM information_schema.columns "
+                "WHERE table_schema='public' AND table_name=%s AND column_name='via'",
+                (table,),
+            ).fetchone() == ("YES", "text"), table
+            assert conn.execute(sql.SQL("SELECT array_agg(via) FROM {}").format(name)).fetchone() == (
+                [None],
+            ), table
+            with conn.transaction(force_rollback=True):
+                conn.execute(sql.SQL("UPDATE {} SET via='assistant'").format(name))
+            for value in ("Assistant", "", "api"):
+                with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+                    conn.execute(sql.SQL("UPDATE {} SET via=%s").format(name), (value,))
+            for privilege in ("SELECT", "INSERT", "UPDATE"):
+                assert conn.execute(
+                    "SELECT has_column_privilege('keep_api',%s,'via',%s)", (table, privilege)
+                ).fetchone() == (True,), (table, privilege)
+    with psycopg.connect(migration_db) as conn:
+        conn.execute("SET LOCAL ROLE keep_worker")
+        for table in ASSISTANT_TABLES:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                conn.execute(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table)))
+    now = datetime.now(UTC)
+    with psycopg.connect(migration_db) as conn:
+        old, old_reply = assistant_chat(conn, tenant, person, now - timedelta(days=31))
+        recent, recent_reply = assistant_chat(conn, tenant, person, now - timedelta(days=1))
+        assistant_chat(conn, other, person, now - timedelta(days=45))
+        foreign_recent, _ = assistant_chat(conn, other, person, now - timedelta(hours=1))
+        insert_chat = (
+            "INSERT INTO assistant_chats(id,tenant_id,principal_id,title,created_at,updated_at) "
+            "VALUES(%s,%s,%s,'New chat',%s,%s)"
+        )
+        insert_message = (
+            "INSERT INTO assistant_messages(id,tenant_id,chat_id,seq,role,body,created_at) "
+            "VALUES(%s,%s,%s,%s,%s,%s,now())"
+        )
+        insert_proposal = (
+            "INSERT INTO assistant_proposals(id,tenant_id,chat_id,message_id,principal_id,state,title,"
+            "items,created_at,expires_at) VALUES(%s,%s,%s,%s,%s,%s,'Assign',%s,%s,%s)"
+        )
+        with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.transaction():
+            conn.execute(insert_chat, (uuid4(), tenant, uuid4(), now, now))
+        with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+            conn.execute(insert_chat, (uuid4(), tenant, person, now, now - timedelta(seconds=1)))
+        with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
+            conn.execute(insert_message, (uuid4(), tenant, recent, 0, "user", "{}"))
+        for seq, role, body in ((5, "system", "{}"), (5, "user", "[]"), (-1, "user", "{}")):
+            with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute(insert_message, (uuid4(), tenant, recent, seq, role, body))
+        # A message belongs to a chat of its own tenant.
+        with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.transaction():
+            conn.execute(insert_message, (uuid4(), other, recent, 5, "user", "{}"))
+        # A proposal's message is in the proposal's own chat.
+        with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.transaction():
+            conn.execute(
+                insert_proposal,
+                (uuid4(), tenant, recent, old_reply, person, "pending", "[]", now, now + timedelta(hours=1)),
+            )
+        for state, expires in (("approved", now + timedelta(hours=1)), ("pending", now)):
+            with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute(
+                    insert_proposal, (uuid4(), tenant, recent, recent_reply, person, state, "[]", now, expires)
+                )
+        for state in ("pending", "approving", "applied", "partial", "not_applied", "cancelled", "expired"):
+            with conn.transaction(force_rollback=True):
+                conn.execute(
+                    insert_proposal,
+                    (uuid4(), tenant, recent, recent_reply, person, state, "[]", now, now + timedelta(hours=1)),
+                )
+    with psycopg.connect(migration_db) as conn:
+        # The Product API sees only the tenant its transaction names.
+        conn.execute("SET LOCAL ROLE keep_api")
+        for table in ASSISTANT_TABLES:
+            assert conn.execute(
+                sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table))
+            ).fetchone() == (0,), table
+        conn.execute("SELECT set_config('keep.tenant_id',%s,true)", (str(tenant),))
+        assert {row[0] for row in conn.execute("SELECT id FROM assistant_chats")} == {old, recent}
+        for table in ("assistant_messages", "assistant_proposals"):
+            assert {
+                row[0]
+                for row in conn.execute(
+                    sql.SQL("SELECT DISTINCT chat_id FROM {}").format(sql.Identifier(table))
+                )
+            } == {old, recent}, table
+        assert conn.execute(
+            "UPDATE assistant_chats SET title='Taken' WHERE id=%s", (foreign_recent,)
+        ).rowcount == 0
+        assert conn.execute("DELETE FROM assistant_chats WHERE id=%s", (foreign_recent,)).rowcount == 0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+            conn.execute(insert_chat, (uuid4(), other, person, now, now))
+        with conn.transaction(force_rollback=True):
+            assistant_chat(conn, tenant, person, now)
+    with psycopg.connect(migration_db) as conn:
+        # The team's retention login reads and deletes chats, nothing else.
+        conn.execute("SET LOCAL ROLE keep_assistant_retention")
+        for statement, params in (
+            ("UPDATE assistant_chats SET title='Kept'", ()),
+            (insert_chat, (uuid4(), tenant, person, now, now)),
+            ("TRUNCATE assistant_chats", ()),
+            ("SELECT count(*) FROM alerts", ()),
+            ("SELECT count(*) FROM incident_activity", ()),
+        ):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                conn.execute(statement, params)
+        # The runbook statement, across every tenant; messages and proposals follow.
+        assert conn.execute(
+            "DELETE FROM assistant_chats WHERE updated_at < now() - interval '30 days'"
+        ).rowcount == 2
+    with psycopg.connect(migration_db) as conn:
+        assert {row[0] for row in conn.execute("SELECT id FROM assistant_chats")} == {
+            recent, foreign_recent,
+        }
+        for table in ("assistant_messages", "assistant_proposals"):
+            assert {
+                row[0]
+                for row in conn.execute(
+                    sql.SQL("SELECT DISTINCT chat_id FROM {}").format(sql.Identifier(table))
+                )
+            } == {recent, foreign_recent}, table
+        # Retention never touches the history approved changes wrote.
+        for table in VIA_TABLES:
+            assert conn.execute(
+                sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table))
+            ).fetchone() == (1,), table
     assert_head_and_privileges(migration_db)

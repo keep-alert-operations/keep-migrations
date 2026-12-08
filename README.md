@@ -117,6 +117,17 @@ grants `keep_api` the writes that publication needs. API and worker code from be
 0070 reads the dropped columns, so stop every API and worker before applying it and
 start only REV-73 services afterwards. The drops can't be undone by a forward
 migration; take a backup first wherever the data matters.
+Revision 0072 (REV-79) adds the Keep assistant's `assistant_chats`,
+`assistant_messages` and `assistant_proposals` tables with forced row-level security
+(tenant-scoped for `keep_api`; workers get no access), the cluster-wide NOLOGIN role
+`keep_assistant_retention`, which may only read and delete those tables, and a
+nullable `via` column (NULL or `assistant`) on `configuration_activity`,
+`maintenance_revisions` and `correlation_rule_revisions`. It rewrites no rows and
+needs no stopped-writer window: older code never writes the new tables or columns
+(its maintenance history, read with `SELECT *`, only gains a null `via`).
+Validating the `via` checks reads each of the three history tables once under the
+migration's table lock. Keep never deletes chats; the operating team grants the
+retention role to its own login and runs the runbook's retention statement.
 Existing continuation values remain nullable and historical unions default to
 full snapshots; no prior replay proof is rewritten by these migrations.
 `schema_migrations` remains the checksum/audit ledger. `alembic_version` records
