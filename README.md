@@ -128,6 +128,16 @@ needs no stopped-writer window: older code never writes the new tables or column
 Validating the `via` checks reads each of the three history tables once under the
 migration's table lock. Keep never deletes chats; the operating team grants the
 retention role to its own login and runs the runbook's retention statement.
+Revision 0073 (REV-82) adds what the assistant knows about a user (`assistant_memory`,
+`assistant_memory_resets`), its review state (`assistant_chat_reviews`,
+`assistant_review_control`) and its problems (`assistant_problems`,
+`assistant_problem_sightings`, `assistant_problem_changes`), and the cluster-wide
+NOLOGIN role `keep_assistant_review`. That role reads the chats of every tenant, can't
+change or delete them, and writes only learned memory, the review state and the
+problems; `keep_api` stays scoped to one tenant and workers get nothing. It changes no
+existing row and needs no stopped-writer window: older code uses none of it. Apply it
+before the Product API, and grant the role to the review service's own login before that
+service starts.
 Existing continuation values remain nullable and historical unions default to
 full snapshots; no prior replay proof is rewritten by these migrations.
 `schema_migrations` remains the checksum/audit ledger. `alembic_version` records
