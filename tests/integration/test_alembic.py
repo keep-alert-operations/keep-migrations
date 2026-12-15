@@ -73,7 +73,7 @@ def cli(dsn, *args):
 
 def assert_head_and_privileges(dsn):
     with psycopg.connect(dsn) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [("0073",)]
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [("0074",)]
         for role in ("keep_api", "keep_worker"):
             for table in ("schema_migrations", "alembic_version"):
                 for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"):
@@ -87,7 +87,7 @@ def assert_head_and_privileges(dsn):
 def test_fresh_install_and_repeat(migration_db):
     migrate(migration_db)
     before = ledger(migration_db)
-    assert len(before) == 70
+    assert len(before) == 71
     migrate(migration_db)
     assert ledger(migration_db) == before
     assert_head_and_privileges(migration_db)
@@ -179,7 +179,7 @@ def test_cli_upgrade_current_and_unsupported_mutations(migration_db):
         ).fetchone() == (None, None)
     upgraded = cli(migration_db, "upgrade", "head")
     assert upgraded.returncode == 0, upgraded.stderr
-    assert "0073" in cli(migration_db, "current").stdout
+    assert "0074" in cli(migration_db, "current").stdout
     for args in (("downgrade", "base"), ("stamp", "base"), ("upgrade", "head", "--sql")):
         assert cli(migration_db, *args).returncode != 0
     assert_head_and_privileges(migration_db)
@@ -235,7 +235,7 @@ def test_two_processes_serialize_on_the_existing_lock(migration_db):
                 if process.poll() is None:
                     process.kill()
                     process.communicate(timeout=10)
-    assert len(ledger(migration_db)) == 70
+    assert len(ledger(migration_db)) == 71
     assert_head_and_privileges(migration_db)
 
 
@@ -1578,6 +1578,49 @@ def test_assistant_review_reads_every_chat_and_writes_only_what_it_found(migrati
             with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
                 conn.execute(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table)))
     assert_head_and_privileges(migration_db)
+
+
+def test_assistant_notes_are_told_never_learned(migration_db):
+    """Requirements: REV-83; assistant 13; plan A9 and A11."""
+    legacy_install(migration_db, "0073")
+    tenant, person = uuid4(), uuid4()
+    memory = (
+        "INSERT INTO assistant_memory(id,tenant_id,principal_id,area,key,value,source,"
+        "last_used_at,created_at,updated_at) VALUES(%s,%s,%s,%s,%s,%s,%s,now(),now(),now())"
+    )
+    note = json.dumps({"note": "call me lassie from now on"})
+    with psycopg.connect(migration_db) as conn:
+        conn.execute("INSERT INTO tenants(id,kind,name,name_key) VALUES(%s,'specific','notes','notes')", (tenant,))
+        conn.execute(
+            "INSERT INTO principals(id,directory_source,object_id,kind,display_name,eligible) "
+            "VALUES(%s,'adapi','dana','user','Dana Levi',true)",
+            (person,),
+        )
+        for area, source in (("words", "told"), ("usual", "learned"), ("style", "told")):
+            conn.execute(memory, (uuid4(), tenant, person, area, area, "{}", source))
+        with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+            conn.execute(memory, (uuid4(), tenant, person, "notes", "n1", note, "told"))
+    rows = "SELECT to_jsonb(m) FROM assistant_memory m WHERE area<>'notes' ORDER BY id"
+    with psycopg.connect(migration_db) as conn:
+        before = conn.execute(rows).fetchall()
+    migrate(migration_db)
+    with psycopg.connect(migration_db) as conn:
+        assert conn.execute(rows).fetchall() == before and len(before) == 3
+        conn.execute("SET LOCAL ROLE keep_api")
+        conn.execute("SELECT set_config('keep.tenant_id',%s,true)", (str(tenant),))
+        conn.execute(memory, (uuid4(), tenant, person, "notes", "n1", note, "told"))
+        for area, source in (("notes", "learned"), ("secrets", "told")):
+            with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute(memory, (uuid4(), tenant, person, area, "n2", note, source))
+    with psycopg.connect(migration_db) as conn:
+        # The review service: a learned note breaks the check, a told one its policy.
+        conn.execute("SET LOCAL ROLE keep_assistant_review")
+        for source, refusal in (
+            ("learned", psycopg.errors.CheckViolation),
+            ("told", psycopg.errors.InsufficientPrivilege),
+        ):
+            with pytest.raises(refusal), conn.transaction():
+                conn.execute(memory, (uuid4(), tenant, person, "notes", "n3", note, source))
 
 
 def legacy_rows(dsn):

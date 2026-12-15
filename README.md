@@ -138,6 +138,11 @@ problems; `keep_api` stays scoped to one tenant and workers get nothing. It chan
 existing row and needs no stopped-writer window: older code uses none of it. Apply it
 before the Product API, and grant the role to the review service's own login before that
 service starts.
+Revision 0074 (REV-83) lets `assistant_memory` hold notes that the user asked the
+assistant to remember, and refuses a note that wasn't told by the user. It changes no
+existing row; validating its two checks reads the table once under the table lock. Apply
+it before the Product API that writes notes. An older Product API fails for a user who
+has a note, so follow the OpenShift runbook before going back.
 Existing continuation values remain nullable and historical unions default to
 full snapshots; no prior replay proof is rewritten by these migrations.
 `schema_migrations` remains the checksum/audit ledger. `alembic_version` records
