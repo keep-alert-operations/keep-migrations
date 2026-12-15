@@ -74,7 +74,6 @@ CREATE TABLE assistant_chat_reviews (
  chat_id uuid PRIMARY KEY,
  tenant_id uuid NOT NULL,
  reviewed_seq integer NOT NULL DEFAULT -1 CHECK (reviewed_seq >= -1),
- reviewed_activity_at timestamptz,
  tries integer NOT NULL DEFAULT 0 CHECK (tries >= 0),
  failed_at timestamptz,
  next_try_at timestamptz,
