@@ -126,7 +126,8 @@ nullable `via` column (NULL or `assistant`) on `configuration_activity`,
 needs no stopped-writer window: older code never writes the new tables or columns
 (its maintenance history, read with `SELECT *`, only gains a null `via`).
 Validating the `via` checks reads each of the three history tables once under the
-migration's table lock. Keep never deletes chats; the operating team grants the
+migration's table lock. Keep deletes a chat only when its user does (REV-84, which
+needed no migration); the operating team grants the
 retention role to its own login and runs the runbook's retention statement.
 Revision 0073 (REV-82) adds what the assistant knows about a user (`assistant_memory`,
 `assistant_memory_resets`), its review state (`assistant_chat_reviews`,
