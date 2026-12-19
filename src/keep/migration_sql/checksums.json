@@ -69,5 +69,6 @@
   "0071_v1_native_fields.sql": "b7f7d7c9cc47c9abaa682e7af296021dbb6c4c489ddbaccececbd453991828ce",
   "0072_keep_assistant.sql": "922b3800d9f8f7b6355d6b3ee3a323c311e34d124b1eb88b7ae95fce444c6b47",
   "0073_assistant_learning.sql": "fb16a943b97575da72dc1b10be6b1f6935df283962aa57d33e39d19f6c7699c3",
-  "0074_assistant_notes.sql": "fce26f685caf62630d1b1bb2e0e06c78c453f7d67adaad46cdc6b1c9013dcf81"
+  "0074_assistant_notes.sql": "fce26f685caf62630d1b1bb2e0e06c78c453f7d67adaad46cdc6b1c9013dcf81",
+  "0075_alert_environment.sql": "455f07cf52c1ea380ee0292bd5810af14a988bc6f06503af7fb21be32d879b87"
 }
