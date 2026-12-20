@@ -73,7 +73,7 @@ def cli(dsn, *args):
 
 def assert_head_and_privileges(dsn):
     with psycopg.connect(dsn) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [("0075",)]
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [("0076",)]
         for role in ("keep_api", "keep_worker"):
             for table in ("schema_migrations", "alembic_version"):
                 for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"):
@@ -87,7 +87,7 @@ def assert_head_and_privileges(dsn):
 def test_fresh_install_and_repeat(migration_db):
     migrate(migration_db)
     before = ledger(migration_db)
-    assert len(before) == 72
+    assert len(before) == 73
     migrate(migration_db)
     assert ledger(migration_db) == before
     assert_head_and_privileges(migration_db)
@@ -179,7 +179,7 @@ def test_cli_upgrade_current_and_unsupported_mutations(migration_db):
         ).fetchone() == (None, None)
     upgraded = cli(migration_db, "upgrade", "head")
     assert upgraded.returncode == 0, upgraded.stderr
-    assert "0075" in cli(migration_db, "current").stdout
+    assert "0076" in cli(migration_db, "current").stdout
     for args in (("downgrade", "base"), ("stamp", "base"), ("upgrade", "head", "--sql")):
         assert cli(migration_db, *args).returncode != 0
     assert_head_and_privileges(migration_db)
@@ -235,7 +235,7 @@ def test_two_processes_serialize_on_the_existing_lock(migration_db):
                 if process.poll() is None:
                     process.kill()
                     process.communicate(timeout=10)
-    assert len(ledger(migration_db)) == 72
+    assert len(ledger(migration_db)) == 73
     assert_head_and_privileges(migration_db)
 
 
@@ -1162,6 +1162,43 @@ def test_alert_environment_is_nullable_and_holds_only_non_production_values(migr
                 assert conn.execute(
                     "SELECT has_column_privilege(%s,'alerts','environment',%s)", (role, privilege)
                 ).fetchone() == (True,), (role, privilege)
+    assert_head_and_privileges(migration_db)
+
+
+def test_configuration_delete_committed_state_has_no_evidence(migration_db):
+    """Requirements: REV-87; presets 13; dashboards 13 (delete without recovery evidence)."""
+    legacy_install(migration_db, "0075")
+    columns = (
+        "INSERT INTO configuration_delete_jobs(id,tenant_id,resource_kind,resource_id,scope,"
+        "command_id,fingerprint,expected_revision,actor_id,actor_label,intent_id,final_id,"
+        "cancel_id,digest,state) VALUES(%s,%s,'preset',%s,%s,%s,'\\x00',1,%s,'Editor',%s,%s,%s,%s,%s)"
+    )
+
+    def job(conn, tenant, state, evidence=True):
+        ids = (uuid4(), uuid4(), uuid4(), "0" * 64) if evidence else (None, None, None, None)
+        conn.execute(
+            columns,
+            (uuid4(), tenant, uuid4(), "scope", uuid4(), uuid4(), *ids, state),
+        )
+
+    with psycopg.connect(migration_db) as conn:
+        (tenant,) = conn.execute("SELECT id FROM tenants WHERE kind='global'").fetchone()
+        job(conn, tenant, "final_protected")
+    migrate(migration_db)
+    with psycopg.connect(migration_db) as conn:
+        # The protected row from before stays valid; a committed one needs no evidence.
+        job(conn, tenant, "committed", evidence=False)
+        assert conn.execute(
+            "SELECT state FROM configuration_delete_jobs ORDER BY state"
+        ).fetchall() == [("committed",), ("final_protected",)]
+    refused = (
+        ("committed", True),  # a committed row never carries evidence
+        ("prepared", False),  # a protected row always does
+        ("unknown", True),
+    )
+    for state, evidence in refused:
+        with psycopg.connect(migration_db) as conn, pytest.raises(psycopg.errors.CheckViolation):
+            job(conn, tenant, state, evidence)
     assert_head_and_privileges(migration_db)
 
 
