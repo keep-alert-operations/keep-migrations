@@ -73,7 +73,7 @@ def cli(dsn, *args):
 
 def assert_head_and_privileges(dsn):
     with psycopg.connect(dsn) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [("0074",)]
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [("0075",)]
         for role in ("keep_api", "keep_worker"):
             for table in ("schema_migrations", "alembic_version"):
                 for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"):
@@ -87,7 +87,7 @@ def assert_head_and_privileges(dsn):
 def test_fresh_install_and_repeat(migration_db):
     migrate(migration_db)
     before = ledger(migration_db)
-    assert len(before) == 71
+    assert len(before) == 72
     migrate(migration_db)
     assert ledger(migration_db) == before
     assert_head_and_privileges(migration_db)
@@ -179,7 +179,7 @@ def test_cli_upgrade_current_and_unsupported_mutations(migration_db):
         ).fetchone() == (None, None)
     upgraded = cli(migration_db, "upgrade", "head")
     assert upgraded.returncode == 0, upgraded.stderr
-    assert "0074" in cli(migration_db, "current").stdout
+    assert "0075" in cli(migration_db, "current").stdout
     for args in (("downgrade", "base"), ("stamp", "base"), ("upgrade", "head", "--sql")):
         assert cli(migration_db, *args).returncode != 0
     assert_head_and_privileges(migration_db)
@@ -235,7 +235,7 @@ def test_two_processes_serialize_on_the_existing_lock(migration_db):
                 if process.poll() is None:
                     process.kill()
                     process.communicate(timeout=10)
-    assert len(ledger(migration_db)) == 71
+    assert len(ledger(migration_db)) == 72
     assert_head_and_privileges(migration_db)
 
 
@@ -1132,6 +1132,35 @@ def test_v1_native_fields_add_object_and_widen_severity(migration_db):
             for privilege in ("SELECT", "INSERT", "UPDATE"):
                 assert conn.execute(
                     "SELECT has_column_privilege(%s,'alerts','object',%s)", (role, privilege)
+                ).fetchone() == (True,), (role, privilege)
+    assert_head_and_privileges(migration_db)
+
+
+def test_alert_environment_is_nullable_and_holds_only_non_production_values(migration_db):
+    """Requirements: REV-85; alert operations 1 and 5 (production is stored as NULL)."""
+    legacy_install(migration_db, "0074")
+    migrate(migration_db)
+    with psycopg.connect(migration_db) as conn:
+        assert conn.execute(
+            "SELECT is_nullable,data_type,column_default FROM information_schema.columns "
+            "WHERE table_schema='public' AND table_name='alerts' AND column_name='environment'"
+        ).fetchone() == ("YES", "text", None)
+        (check,) = conn.execute(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+            "WHERE conrelid='alerts'::regclass AND conname='alerts_environment_check'"
+        ).fetchone()
+        for value in ("integration", "stage", "development", "test"):
+            assert f"'{value}'" in check
+        assert "production" not in check
+        # No index: the field is filtered through Elasticsearch, not PostgreSQL.
+        assert conn.execute(
+            "SELECT count(*) FROM pg_indexes WHERE tablename='alerts' "
+            "AND indexdef LIKE '%environment%'"
+        ).fetchone() == (0,)
+        for role in ("keep_api", "keep_worker"):
+            for privilege in ("SELECT", "INSERT", "UPDATE"):
+                assert conn.execute(
+                    "SELECT has_column_privilege(%s,'alerts','environment',%s)", (role, privilege)
                 ).fetchone() == (True,), (role, privilege)
     assert_head_and_privileges(migration_db)
 
